@@ -10,6 +10,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 import traceback
 from datetime import date, datetime
 
@@ -21,9 +22,13 @@ from .logging_setup import get_logger, setup_logging
 from .models import CuratedItem
 from .scheduling import is_within_window
 from .sources import enrich_links, fetch_candidates
+from .spool import DigestSpool
 from .telegram import TelegramClient
 
 log = get_logger(__name__)
+
+PERSIST_ATTEMPTS = 3
+PERSIST_BACKOFF = (5, 15)  # паузы между попытками записи в БД, сек
 
 
 def run(dry_run: bool = False, scheduled: bool = False) -> None:
@@ -69,12 +74,28 @@ def run(dry_run: bool = False, scheduled: bool = False) -> None:
         return
 
     settings.require_telegram()
-    # Сохраняем выпуск в БД — бот читает именно отсюда.
-    _persist_digest(settings, items)
-    # Помечаем обработанным, чтобы истории не всплыли в будущих выпусках.
+    if not items:
+        log.info("Ничего не отобрано — сохранять и уведомлять нечего.")
+        return
+
+    today = date.today()
+    spool = DigestSpool(settings.seen_path.parent)
+    # Сперва дозаливаем то, что зависло с прошлых запусков.
+    _flush_pending(settings, spool)
+    # Страховка: платный контент ложится на диск ДО попытки записи в БД.
+    spool.save(items, today)
+
+    persisted = _persist_digest(settings, items, today)
+    # Помечаем обработанным в любом случае: контент уже в спуле, повторно не курируем.
     seen.mark_sent(items)
-    # Вместо стены текста — короткий пинг со ссылкой в карточки бота.
-    _notify_subscribers(settings, items)
+
+    if persisted:
+        spool.discard(today)
+        # Вместо стены текста — короткий пинг со ссылкой в карточки бота.
+        _notify_subscribers(settings, items)
+    else:
+        # Открывать в боте нечего — вместо кнопки шлём алерт.
+        _alert_db_down(settings, items, today)
 
 
 def _notify_subscribers(settings: Settings, items: list[CuratedItem]) -> None:
@@ -96,10 +117,8 @@ def _notify_subscribers(settings: Settings, items: list[CuratedItem]) -> None:
             log.warning("Уведомление не доставлено user_id=%s", uid, exc_info=True)
 
 
-def _persist_digest(settings: Settings, items: list[CuratedItem]) -> None:
-    """Пишет отобранные истории в Postgres как выпуск за сегодня (best-effort)."""
-    if not settings.database_url or not items:
-        return
+def _write_digest(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
+    """Одна попытка записи выпуска в БД. Исключения пробрасывает наверх."""
     from .db import make_engine, make_sessionmaker, repo
 
     async def _run() -> None:
@@ -107,15 +126,62 @@ def _persist_digest(settings: Settings, items: list[CuratedItem]) -> None:
         try:
             sessionmaker = make_sessionmaker(engine)
             async with sessionmaker() as session, session.begin():
-                await repo.insert_digest(session, items, date.today())
+                await repo.insert_digest(session, items, digest_date)
         finally:
             await engine.dispose()
 
-    try:
-        asyncio.run(_run())
-        log.info("В БД сохранён выпуск за %s: %d историй.", date.today(), len(items))
-    except Exception:  # noqa: BLE001 — БД не должна ронять доставку
-        log.warning("Не удалось сохранить выпуск в БД (пропускаю).", exc_info=True)
+    asyncio.run(_run())
+
+
+def _persist_digest(settings: Settings, items: list[CuratedItem], digest_date: date) -> bool:
+    """Пишет выпуск в Postgres с ретраями. True — если сохранён.
+
+    Ретраи нужны из-за scale-to-zero у Neon: холодный компьют может не успеть
+    проснуться к первой попытке (именно так был потерян выпуск 2026-08-18).
+    """
+    if not settings.database_url or not items:
+        return False
+    for attempt in range(1, PERSIST_ATTEMPTS + 1):
+        try:
+            _write_digest(settings, items, digest_date)
+            log.info("В БД сохранён выпуск за %s: %d историй.", digest_date, len(items))
+            return True
+        except Exception:  # noqa: BLE001 — БД не должна ронять доставку
+            last = attempt == PERSIST_ATTEMPTS
+            log.warning(
+                "Запись в БД не удалась (попытка %d/%d)%s",
+                attempt,
+                PERSIST_ATTEMPTS,
+                "." if last else " — повторю.",
+                exc_info=last,
+            )
+            if not last:
+                time.sleep(PERSIST_BACKOFF[attempt - 1])
+    return False
+
+
+def _flush_pending(settings: Settings, spool: DigestSpool) -> None:
+    """Дозаливает выпуски, зависшие в спуле с прошлых запусков."""
+    if not settings.database_url:
+        return
+    for digest_date, items in spool.load_all():
+        if _persist_digest(settings, items, digest_date):
+            spool.discard(digest_date)
+            log.info("Долит зависший выпуск за %s (%d историй).", digest_date, len(items))
+        else:
+            # БД недоступна — остальные тоже не зальются, пробуем в следующий раз.
+            log.warning("Зависший выпуск за %s не залит — оставляю в спуле.", digest_date)
+            return
+
+
+def _alert_db_down(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
+    """Сообщает, что выпуск собран, но не сохранён — открывать в боте нечего."""
+    log.error("Выпуск за %s не сохранён в БД — уведомление с кнопкой не отправлено.", digest_date)
+    client = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
+    client.send_error(  # send_error сам глотает свои исключения
+        f"⚠️ Дайджест за {digest_date:%d.%m.%Y} собран ({len(items)} историй), "
+        "но БД недоступна.\nСохранил локально — залью при следующем запуске."
+    )
 
 
 def health_check() -> bool:

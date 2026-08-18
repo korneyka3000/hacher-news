@@ -44,6 +44,7 @@ def make_engine(database_url: str) -> AsyncEngine:
         poolclass=NullPool,
         connect_args={
             "ssl": "require",  # Neon требует TLS; cert валиден, verify не обязателен
+            "timeout": 20,  # быстрый фейл вместо 60с — пробуждение Neon добираем ретраями
             "statement_cache_size": 0,  # asyncpg: без client-side кэша под PgBouncer
             "prepared_statement_cache_size": 0,  # SQLAlchemy asyncpg-адаптер: тоже без кэша
         },
