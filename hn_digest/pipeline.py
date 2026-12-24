@@ -1,187 +1,201 @@
-"""Оркестрация: сбор → антидубли → курация → форматирование → доставка.
+"""Оркестрация: сбор → антидубли → курация → запись в БД → уведомление.
 
-При любом падении шлёт уведомление в Telegram (если возможно) и выходит с
-ненулевым кодом, чтобы launchd зафиксировал ошибку в логах.
+Выпуск собирает сервер по внешнему сигналу (см. bot/main.py), и сигнал может прийти
+повторно. Поэтому прогон идемпотентен: день захватывается в `digest_runs`, готовый
+выпуск лежит в `posts`, и повтор продолжает с незавершённого шага.
+
+При любом падении шлёт уведомление в Telegram (если возможно).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 import sys
 import time
 import traceback
-from datetime import date, datetime
+from collections.abc import Awaitable, Callable
+from datetime import date, timedelta
+from typing import TypeVar
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import Settings
 from .curation import curate
-from .dedup import SeenStore
 from .formatting import build_messages, build_notification
 from .logging_setup import get_logger, setup_logging
 from .models import CuratedItem
-from .scheduling import is_within_window
 from .sources import enrich_links, fetch_candidates
-from .spool import DigestSpool
 from .telegram import TelegramClient
 
 log = get_logger(__name__)
 
-PERSIST_ATTEMPTS = 3
-PERSIST_BACKOFF = (5, 15)  # паузы между попытками записи в БД, сек
+DB_ATTEMPTS = 3
+DB_BACKOFF = (5, 15)  # паузы между попытками обращения к БД, сек
+
+# Заметно дольше обычного прогона (около минуты), но короче 15 минут между
+# сигналами: второй должен подхватить выпуск, если процесс умер на середине.
+CLAIM_LEASE = timedelta(minutes=12)
+
+T = TypeVar("T")
 
 
-def run(dry_run: bool = False, scheduled: bool = False) -> None:
+class DigestError(Exception):
+    """Выпуск не удался; о причине уже сообщено в лог и в Telegram."""
+
+
+def run() -> bool:
+    """Выпускает сегодняшний дайджест. False — выпуск уже готов или собирается сейчас."""
     settings = Settings.from_env()
+    settings.require_telegram()
+    settings.require_database()
+    today = date.today()
 
-    # В плановом режиме (--scheduled из launchd) пропускаем поздний запуск:
-    # если Mac спал и проснулся сильно позже цели — выжимка уже неактуальна.
-    if scheduled and not is_within_window(
-        datetime.now(),
-        settings.schedule_hour,
-        settings.schedule_minute,
-        settings.run_window_minutes,
-    ):
-        log.info(
-            "Пропуск: запуск позже окна (%02d:%02d + %d мин) — вероятно, машина спала. "
-            "Ничего не отправляю.",
-            settings.schedule_hour,
-            settings.schedule_minute,
-            settings.run_window_minutes,
-        )
-        return
+    if not _claim(settings, today):
+        log.info("Выпуск за %s уже готов или собирается — выхожу.", today)
+        return False
+    try:
+        # Выпуск мог сохраниться в прошлый раз, а уведомление — не уйти.
+        items = _load_items(settings, today)
+        if not items:
+            items = _collect(settings, today)
+            if items:
+                _save_items(settings, items, today)
+        if items:
+            # Вместо стены текста — короткий пинг со ссылкой в карточки бота.
+            _notify_subscribers(settings, items, today)
+        _finish(settings, today)
+    except BaseException:
+        _release(settings, today)
+        raise
+    return True
 
-    seen = SeenStore(settings.seen_path, settings.seen_ttl_days)
 
+def preview() -> None:
+    """Сухой прогон: печатает дайджест, ничего не пишет в БД и не отправляет."""
+    settings = Settings.from_env()
+    settings.require_database()
+    items = _collect(settings, date.today())
+    messages = build_messages(items)
+    print("\n\n===== DRY RUN (в Telegram не отправлено) =====\n")
+    print("\n\n----- следующее сообщение -----\n\n".join(messages))
+    print(f"\n[dry-run] сообщений: {len(messages)}, историй к отправке: {len(items)}")
+
+
+def _collect(settings: Settings, today: date) -> list[CuratedItem]:
+    """Сбор и курация. Антидубли читаем первыми: без БД токены тратить незачем."""
+    seen = _load_seen(settings, today)
     candidates = fetch_candidates(settings)
-    fresh = seen.filter_new(candidates)
+    fresh = [s for s in candidates if s.id not in seen]
     # Обогащаем ТОЛЬКО свежие истории — не тратим сеть на будущие дубли.
     enrich_links(fresh, settings.enrich_top_n)
     items = curate(fresh, settings)
-    messages = build_messages(items)
-    log.info(
-        "Итог: кандидатов=%s, свежих=%s, отобрано=%s, сообщений=%s",
-        len(candidates),
-        len(fresh),
-        len(items),
-        len(messages),
-    )
-
-    if dry_run:
-        print("\n\n===== DRY RUN (в Telegram не отправлено) =====\n")
-        print("\n\n----- следующее сообщение -----\n\n".join(messages))
-        print(f"\n[dry-run] сообщений: {len(messages)}, историй к отправке: {len(items)}")
-        return
-
-    settings.require_telegram()
-    if not items:
-        log.info("Ничего не отобрано — сохранять и уведомлять нечего.")
-        return
-
-    today = date.today()
-    spool = DigestSpool(settings.seen_path.parent)
-    # Сперва дозаливаем то, что зависло с прошлых запусков.
-    _flush_pending(settings, spool)
-    # Страховка: платный контент ложится на диск ДО попытки записи в БД.
-    spool.save(items, today)
-
-    persisted = _persist_digest(settings, items, today)
-    # Помечаем обработанным в любом случае: контент уже в спуле, повторно не курируем.
-    seen.mark_sent(items)
-
-    if persisted:
-        spool.discard(today)
-        # Вместо стены текста — короткий пинг со ссылкой в карточки бота.
-        _notify_subscribers(settings, items)
-    else:
-        # Открывать в боте нечего — вместо кнопки шлём алерт.
-        _alert_db_down(settings, items, today)
+    log.info("Итог: кандидатов=%s, свежих=%s, отобрано=%s", len(candidates), len(fresh), len(items))
+    return items
 
 
-def _notify_subscribers(settings: Settings, items: list[CuratedItem]) -> None:
+def _notify_subscribers(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
     """Шлёт каждому из whitelist короткое уведомление с кнопкой «Открыть» в бот."""
-    if not items or not settings.bot_allowed_user_ids:
-        return
     client = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
-    try:
-        username = client.get_username()
-    except Exception:  # noqa: BLE001 — без username deep-link не собрать
-        log.warning("getMe не удался — уведомления не отправлены.", exc_info=True)
-        return
-    text, markup = build_notification(date.today(), items, username)
+    # Без username не собрать deep-link. Ошибку пробрасываем: повторный сигнал
+    # возьмёт готовый выпуск из БД и попробует только разослать.
+    username = client.get_username()
+    text, markup = build_notification(digest_date, items, username)
+    delivered = 0
     for uid in settings.bot_allowed_user_ids:
         try:
             client.send(text, chat_id=uid, reply_markup=markup)
-            log.info("Уведомление доставлено user_id=%s", uid)
+            delivered += 1
         except Exception:  # noqa: BLE001 — напр. пользователь не нажал Start (403)
-            log.warning("Уведомление не доставлено user_id=%s", uid, exc_info=True)
+            log.warning("Уведомление одному из получателей не доставлено.", exc_info=True)
+    log.info("Уведомлений доставлено: %s/%s", delivered, len(settings.bot_allowed_user_ids))
 
 
-def _write_digest(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
-    """Одна попытка записи выпуска в БД. Исключения пробрасывает наверх."""
-    from .db import make_engine, make_sessionmaker, repo
+def _with_session(settings: Settings, op: Callable[[AsyncSession], Awaitable[T]]) -> T:
+    """Выполняет `op` в одной транзакции на свежем движке. Исключения пробрасывает."""
+    from .db import make_engine, make_sessionmaker
 
-    async def _run() -> None:
+    async def _run() -> T:
         engine = make_engine(settings.database_url)
         try:
-            sessionmaker = make_sessionmaker(engine)
-            async with sessionmaker() as session, session.begin():
-                await repo.insert_digest(session, items, digest_date)
+            async with make_sessionmaker(engine)() as session, session.begin():
+                return await op(session)
         finally:
             await engine.dispose()
 
-    asyncio.run(_run())
+    return asyncio.run(_run())
 
 
-def _persist_digest(settings: Settings, items: list[CuratedItem], digest_date: date) -> bool:
-    """Пишет выпуск в Postgres с ретраями. True — если сохранён.
+def _with_db_retries(what: str, fn: Callable[[], T]) -> T:
+    """Ретраит обращение к БД; после последней попытки пробрасывает исключение.
 
     Ретраи нужны из-за scale-to-zero у Neon: холодный компьют может не успеть
     проснуться к первой попытке (именно так был потерян выпуск 2026-08-18).
     """
-    if not settings.database_url or not items:
-        return False
-    for attempt in range(1, PERSIST_ATTEMPTS + 1):
+    for attempt in range(1, DB_ATTEMPTS + 1):
         try:
-            _write_digest(settings, items, digest_date)
-            log.info("В БД сохранён выпуск за %s: %d историй.", digest_date, len(items))
-            return True
-        except Exception:  # noqa: BLE001 — БД не должна ронять доставку
-            last = attempt == PERSIST_ATTEMPTS
+            return fn()
+        except Exception:  # noqa: BLE001
+            last = attempt == DB_ATTEMPTS
             log.warning(
-                "Запись в БД не удалась (попытка %d/%d)%s",
+                "%s: попытка %d/%d не удалась%s",
+                what,
                 attempt,
-                PERSIST_ATTEMPTS,
+                DB_ATTEMPTS,
                 "." if last else " — повторю.",
                 exc_info=last,
             )
-            if not last:
-                time.sleep(PERSIST_BACKOFF[attempt - 1])
-    return False
+            if last:
+                raise
+            time.sleep(DB_BACKOFF[attempt - 1])
+    raise AssertionError("unreachable")
 
 
-def _flush_pending(settings: Settings, spool: DigestSpool) -> None:
-    """Дозаливает выпуски, зависшие в спуле с прошлых запусков."""
-    if not settings.database_url:
-        return
-    for digest_date, items in spool.load_all():
-        if _persist_digest(settings, items, digest_date):
-            spool.discard(digest_date)
-            log.info("Долит зависший выпуск за %s (%d историй).", digest_date, len(items))
-        else:
-            # БД недоступна — остальные тоже не зальются, пробуем в следующий раз.
-            log.warning("Зависший выпуск за %s не залит — оставляю в спуле.", digest_date)
-            return
+def _in_db(settings: Settings, what: str, op: Callable[[AsyncSession], Awaitable[T]]) -> T:
+    return _with_db_retries(what, lambda: _with_session(settings, op))
 
 
-def _alert_db_down(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
-    """Сообщает, что выпуск собран, но не сохранён — открывать в боте нечего."""
-    log.error("Выпуск за %s не сохранён в БД — уведомление с кнопкой не отправлено.", digest_date)
-    client = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
-    client.send_error(  # send_error сам глотает свои исключения
-        f"⚠️ Дайджест за {digest_date:%d.%m.%Y} собран ({len(items)} историй), "
-        "но БД недоступна.\nСохранил локально — залью при следующем запуске."
-    )
+def _claim(settings: Settings, today: date) -> bool:
+    from .db import repo
+
+    return _in_db(settings, "Захват выпуска", lambda s: repo.claim_run(s, today, CLAIM_LEASE))
+
+
+def _finish(settings: Settings, today: date) -> None:
+    from .db import repo
+
+    _in_db(settings, "Завершение выпуска", lambda s: repo.finish_run(s, today))
+
+
+def _release(settings: Settings, today: date) -> None:
+    """Снимает захват после сбоя. Не вышло — он сам истечёт через CLAIM_LEASE."""
+    from .db import repo
+
+    try:
+        _with_session(settings, lambda s: repo.release_run(s, today))
+    except Exception:  # noqa: BLE001 — не заслоняем исходную ошибку
+        log.warning("Не удалось снять захват выпуска за %s.", today, exc_info=True)
+
+
+def _load_seen(settings: Settings, today: date) -> set[str]:
+    """hn_id историй, опубликованных за последние SEEN_TTL_DAYS дней."""
+    from .db import repo
+
+    since = today - timedelta(days=settings.seen_ttl_days)
+    return _in_db(settings, "Чтение антидублей", lambda s: repo.hn_ids_since(s, since))
+
+
+def _load_items(settings: Settings, today: date) -> list[CuratedItem]:
+    from .db import repo
+
+    return _in_db(settings, "Чтение выпуска", lambda s: repo.load_digest(s, today))
+
+
+def _save_items(settings: Settings, items: list[CuratedItem], today: date) -> None:
+    from .db import repo
+
+    _in_db(settings, "Запись выпуска", lambda s: repo.insert_digest(s, items, today))
+    log.info("В БД сохранён выпуск за %s: %d историй.", today, len(items))
 
 
 def health_check() -> bool:
@@ -198,32 +212,10 @@ def health_check() -> bool:
     has_tg = bool(settings.telegram_bot_token and settings.telegram_chat_id)
     check("Telegram-креды", has_tg, "заданы" if has_tg else "не заданы (см. .env)")
 
-    try:
-        proc = subprocess.run(
-            [settings.claude_bin, "--version"], capture_output=True, text=True, timeout=30
-        )
-        ver = (proc.stdout or proc.stderr or "").strip().splitlines()
-        check(f"Claude Code ({settings.claude_bin})", proc.returncode == 0, ver[0] if ver else "")
-    except (FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
-        check(f"Claude Code ({settings.claude_bin})", False, str(exc))
-
-    state_dir = settings.seen_path.parent
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        writable = os.access(state_dir, os.W_OK)
-        check(
-            f"Каталог state ({state_dir})",
-            writable,
-            "доступен на запись" if writable else "нет доступа на запись",
-        )
-    except OSError as exc:
-        check(f"Каталог state ({state_dir})", False, str(exc))
-
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        print(
-            "⚠️  Задан ANTHROPIC_API_KEY — при подписке Max это может ломать "
-            "`claude -p` (401). Убери из окружения, если курация падает."
-        )
+    has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    check("Ключ Claude API", has_key, "задан" if has_key else "нет ANTHROPIC_API_KEY (см. .env)")
+    has_db = bool(settings.database_url)
+    check("База данных", has_db, "задана" if has_db else "нет DATABASE_URL (см. .env)")
 
     print("\nИтог:", "готово к работе ✅" if ok else "есть проблемы ❌")
     return ok
@@ -241,24 +233,33 @@ def _notify_failure(exc: BaseException) -> None:
         log.error("Уведомление о падении не отправлено: %s", notify_exc)
 
 
+def run_reported() -> bool:
+    """`run()`, который о любом сбое пишет в лог и в Telegram, а наружу даёт DigestError."""
+    log.info("=== HN Digest старт ===")
+    try:
+        published = run()
+    except SystemExit as exc:
+        # SystemExit несёт понятное сообщение об ошибке конфигурации/окружения.
+        # Наружу его не выпускаем: внутри веб-сервера он остановил бы процесс.
+        log.error("%s", exc)
+        _notify_failure(RuntimeError(str(exc.code)))
+        raise DigestError(str(exc.code)) from None
+    except Exception as exc:  # noqa: BLE001
+        log.error("Непойманная ошибка:\n%s", traceback.format_exc())
+        _notify_failure(exc)
+        raise DigestError(type(exc).__name__) from exc
+    log.info("=== HN Digest готово ===")
+    return published
+
+
 def main() -> None:
     setup_logging()
     if "--health" in sys.argv:
         sys.exit(0 if health_check() else 1)
-
-    dry_run = "--dry-run" in sys.argv
-    scheduled = "--scheduled" in sys.argv
-    log.info("=== HN Digest старт%s ===", " (dry-run)" if dry_run else "")
+    if "--dry-run" in sys.argv:
+        preview()
+        return
     try:
-        run(dry_run=dry_run, scheduled=scheduled)
-    except SystemExit as exc:
-        # SystemExit несёт понятное сообщение об ошибке конфигурации/окружения.
-        if exc.code not in (0, None):
-            log.error("%s", exc)
-            _notify_failure(RuntimeError(str(exc.code)))
-        raise
-    except Exception as exc:  # noqa: BLE001
-        log.error("Непойманная ошибка:\n%s", traceback.format_exc())
-        _notify_failure(exc)
+        run_reported()
+    except DigestError:
         sys.exit(1)
-    log.info("=== HN Digest готово ===")

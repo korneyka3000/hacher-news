@@ -6,8 +6,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-# Корень проекта (папка, где лежат .env, state/ и т.д.) — на уровень выше пакета.
+# Корень проекта (папка, где лежит .env) — на уровень выше пакета.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_CLAUDE_MODEL = "claude-opus-5-6"
 
 
 def load_env(env_path: Path | None = None) -> None:
@@ -37,24 +39,19 @@ def _parse_ids(raw: str) -> frozenset[int]:
 class Settings:
     telegram_bot_token: str
     telegram_chat_id: str
-    claude_bin: str
     claude_model: str
     hn_frontpage_count: int
     hn_showhn_count: int
     hn_min_points: int
     hn_lookback_hours: int
     enrich_top_n: int
-    seen_path: Path
     seen_ttl_days: int
-    usage_path: Path
-    schedule_hour: int
-    schedule_minute: int
-    run_window_minutes: int
     # Бот + БД:
     database_url: str
     bot_allowed_user_ids: frozenset[int]
     webhook_base_url: str
     webhook_secret: str
+    digest_trigger_secret: str
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -62,30 +59,27 @@ class Settings:
         return cls(
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
-            claude_bin=os.environ.get("CLAUDE_BIN", "claude").strip(),
-            claude_model=os.environ.get("CLAUDE_MODEL", "").strip(),
+            claude_model=os.environ.get("CLAUDE_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL,
             hn_frontpage_count=int(os.environ.get("HN_FRONTPAGE_COUNT", "50")),
             hn_showhn_count=int(os.environ.get("HN_SHOWHN_COUNT", "30")),
             hn_min_points=int(os.environ.get("HN_MIN_POINTS", "20")),
             hn_lookback_hours=int(os.environ.get("HN_LOOKBACK_HOURS", "36")),
             enrich_top_n=int(os.environ.get("ENRICH_TOP_N", "25")),
-            seen_path=Path(os.environ.get("SEEN_PATH", str(PROJECT_ROOT / "state" / "seen.json"))),
             seen_ttl_days=int(os.environ.get("SEEN_TTL_DAYS", "30")),
-            usage_path=Path(
-                os.environ.get("USAGE_PATH", str(PROJECT_ROOT / "state" / "usage.jsonl"))
-            ),
-            schedule_hour=int(os.environ.get("SCHEDULE_HOUR", "9")),
-            schedule_minute=int(os.environ.get("SCHEDULE_MINUTE", "0")),
-            run_window_minutes=int(os.environ.get("RUN_WINDOW_MINUTES", "90")),
             database_url=os.environ.get("DATABASE_URL", "").strip(),
             bot_allowed_user_ids=_parse_ids(os.environ.get("BOT_ALLOWED_USER_IDS", "")),
             webhook_base_url=os.environ.get("WEBHOOK_BASE_URL", "").strip().rstrip("/"),
             webhook_secret=os.environ.get("WEBHOOK_SECRET", "").strip(),
+            digest_trigger_secret=os.environ.get("DIGEST_TRIGGER_SECRET", "").strip(),
         )
 
     def require_telegram(self) -> None:
         if not self.telegram_bot_token or not self.telegram_chat_id:
             raise SystemExit("Не заданы TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (см. .env).")
+
+    def require_database(self) -> None:
+        if not self.database_url:
+            raise SystemExit("Не задан DATABASE_URL (см. .env): антидубли и выпуски лежат в БД.")
 
     def require_bot(self) -> None:
         """Проверяет минимум для запуска бота (без webhook — polling-режим)."""

@@ -43,6 +43,20 @@ class Post(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class DigestRun(Base):
+    """Прогон за день: не даёт повторному сигналу собрать второй выпуск.
+
+    claimed_at NULL — день свободен (прошлая попытка упала); finished_at — выпуск
+    сохранён и разослан.
+    """
+
+    __tablename__ = "digest_runs"
+
+    digest_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class UserPost(Base):
     """Личное состояние пользователя по посту: просмотрено / сохранено.
 

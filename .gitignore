@@ -10,3 +10,4 @@ hn_digest.err
 .agents/
 .pytest_cache/
 .ruff_cache/
+.wrangler/
