@@ -6,31 +6,31 @@
 ## Что это
 
 Мини-сервис: раз в день собирает истории с Hacker News, отбирает стоящее через
-Claude Code CLI и постит дайджест в Telegram. Запускается по расписанию через
-macOS `launchd`. Подробности пользовательского сценария — в `README.md`.
+Claude API и постит дайджест в Telegram. Запускается по
+внешнему сигналу на сервере бота. Подробности пользовательского сценария — в `README.md`.
 
 ## Как запускать и проверять
 
 ```bash
 uv run python -m hn_digest --dry-run   # прогон без отправки в Telegram (печать в консоль)
 uv run python -m hn_digest             # боевой прогон
-uv run pytest                          # юнит-тесты (без сети/claude/telegram)
+uv run pytest                          # юнит-тесты (без сети/Claude API/telegram)
 ```
 
 `uv` сам поднимает окружение из `pyproject.toml`. Отдельно ставить зависимости не нужно.
 **После любых изменений в логике гоняй `uv run pytest`.** Живые прогоны (`--dry-run`
-и боевой) требуют сети, установленного `claude` и валидного логина — в CI/песочнице
+и боевой) требуют сети, `ANTHROPIC_API_KEY` и `DATABASE_URL` — в CI/песочнице
 они не пройдут, полагайся на pytest.
 
 ## Архитектура (поток данных)
 
 ```
-sources.fetch_candidates()      # HN Algolia API → list[Story]
-   → dedup.SeenStore.filter_new # выкидывает уже отправленные
-   → curation.curate()          # claude -p → list[CuratedItem]
-   → formatting.build_messages  # → list[str] (HTML, чанки ≤ 4096)
-   → telegram.TelegramClient    # отправка
-   → dedup.SeenStore.mark_sent  # запоминаем отправленное
+   → sources.fetch_candidates() # HN Algolia API → list[Story]
+pipeline._claim()               # захват дня в digest_runs
+   → pipeline._load_seen        # hn_id из БД: выкидываем уже опубликованные
+   → curation.curate()          # Claude API → list[CuratedItem]
+   → pipeline._save_items       # выпуск в Postgres (он же история антидублей)
+   → telegram.TelegramClient    # короткое уведомление со ссылкой в бот
 ```
 
 Всё это связывает `pipeline.run()`; `pipeline.main()` добавляет логирование и
@@ -43,8 +43,7 @@ sources.fetch_candidates()      # HN Algolia API → list[Story]
 | `config.py`        | `Settings` (dataclass) + загрузка `.env`. Единственный источник настроек.|
 | `models.py`        | `Story` (кандидат) и `CuratedItem` (после Claude). Чистые dataclass'ы.  |
 | `sources.py`       | Fetch с Hacker News (Algolia), пороги, дедуп внутри выборки.            |
-| `dedup.py`         | `SeenStore` — персистентные антидубли (`state/seen.json`), TTL-прунинг.  |
-| `curation.py`      | Вызов `claude -p`, промпт, парсинг JSON-ответа модели.                   |
+| `curation.py`      | Запрос к Claude API, промпт, схема и разбор ответа.                      |
 | `formatting.py`    | Сборка Telegram-сообщений: HTML-экранирование, чанкинг под лимит.        |
 | `telegram.py`      | `TelegramClient`: `send`, `send_all`, `send_error`.                      |
 | `pipeline.py`      | Оркестрация + обработка падений + уведомление.                          |
@@ -64,11 +63,17 @@ sources.fetch_candidates()      # HN Algolia API → list[Story]
 
 ## Подводные камни (важно)
 
-- **`claude -p` и авторизация.** Курация идёт через подписку Claude Code (Max),
-  НЕ через Anthropic API. Если в окружении есть битый `ANTHROPIC_API_KEY`, CLI
-  падает с `401`. launchd наследует окружение логина — держи профиль чистым.
-- **`--dry-run` не помечает отправленным.** `mark_sent` вызывается только после
-  реальной доставки. Это осознанно: сухой прогон не должен «съедать» истории.
+- **Ошибка курации — это падение, а не пустой выпуск.** `curate` бросает `SystemExit`
+  при любом `stop_reason`, кроме `end_turn`: иначе сбой выглядел бы как «ничего стоящего».
+- **Сигнал к выпуску приходит повторно.** Прогон обязан оставаться идемпотентным: день
+  захватывается в `digest_runs`, готовый выпуск берётся из `posts`. Новый шаг с внешним
+  эффектом должен переживать повтор.
+- **`SystemExit` не должен выйти из `run_reported()`.** Пайплайн работает внутри
+  веб-сервера, и необработанный `SystemExit` остановил бы процесс.
+- **Репозиторий публичный.** Не коммить id пользователей и секреты; не логируй токены и
+  URL Bot API (в них токен).
+- **`--dry-run` не помечает отправленным.** Запись в базу, а с ней и антидубли, происходит только
+  в боевом прогоне. Это осознанно: сухой прогон не должен «съедать» истории.
 - **Помечаем только опубликованное**, а не всех кандидатов. Отклонённые Claude
   истории могут всплыть снова завтра (если наберут вистов) — это by design.
 - **Лимит Telegram 4096.** Не собирай сообщения вручную — используй
@@ -87,7 +92,7 @@ sources.fetch_candidates()      # HN Algolia API → list[Story]
 - **Другой мессенджер**: сделай клиент рядом с `telegram.py` с тем же интерфейсом
   (`send_all`, `send_error`), подмени в `pipeline.run`.
 - **Тюнинг отбора**: промпт в `curation.CURATION_PROMPT`; пороги — в `config`/`.env`.
-- **Расписание**: `com.korney.hndigest.plist` (`StartCalendarInterval`).
+- **Расписание**: `signal/wrangler.jsonc` (Cloudflare Worker шлёт `POST /internal/digest`).
 
 При добавлении фичи: обнови модуль → добавь тест в `tests/test_core.py` →
 `uv run pytest` → при необходимости обнови `README.md` и этот файл.
@@ -95,7 +100,7 @@ sources.fetch_candidates()      # HN Algolia API → list[Story]
 ## Чего не делать
 
 - Не коммитить `.env`, `state/`, логи (уже в `.gitignore`).
-- Не переносить курацию на платный Anthropic API без явной просьбы владельца
-  (смысл проекта — уложиться в подписку Max).
+- Не возвращать курацию на `claude -p` под личной подпиской: у бота есть другие читатели,
+  а подписка для этого не предназначена.
 - Не удалять/переименовывать поля `Story`/`CuratedItem` без правки `formatting`
   и `curation` (они завязаны на имена полей из JSON модели).

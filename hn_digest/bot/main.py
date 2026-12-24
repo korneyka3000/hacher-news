@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hmac
 from contextlib import asynccontextmanager
 
 from aiogram.types import Update
@@ -18,11 +19,13 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from ..config import Settings
 from ..db import make_engine, make_sessionmaker
 from ..logging_setup import get_logger, setup_logging
+from ..pipeline import DigestError, run_reported
 from .app import build_dispatcher, create_bot
 
 log = get_logger(__name__)
 
 WEBHOOK_PATH = "/tg/webhook"
+DIGEST_PATH = "/internal/digest"
 
 
 @asynccontextmanager
@@ -39,13 +42,16 @@ async def lifespan(app: FastAPI):
     app.state.bot = bot
     app.state.dp = dp
     app.state.secret = settings.webhook_secret
+    app.state.digest_secret = settings.digest_trigger_secret
 
     if settings.webhook_base_url:
         url = f"{settings.webhook_base_url}{WEBHOOK_PATH}"
         await bot.set_webhook(
             url,
             secret_token=settings.webhook_secret,
-            drop_pending_updates=True,
+            # Приложение просыпается от входящих запросов: сбрасывать очередь при
+            # старте — значит терять нажатия, которые его и разбудили.
+            drop_pending_updates=False,
             allowed_updates=dp.resolve_used_update_types(),
         )
         log.info("Webhook установлен: %s", url)
@@ -67,6 +73,27 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/health")
 async def health() -> dict[str, bool]:
     return {"ok": True}
+
+
+@app.post(DIGEST_PATH)
+def trigger_digest(request: Request, authorization: str = Header(default="")) -> dict[str, str]:
+    """Собирает сегодняшний выпуск по сигналу внешнего планировщика.
+
+    Обычная `def`: FastAPI выполнит её в пуле потоков, и бот продолжит отвечать.
+    Ответ уходит после завершения, поэтому на время прогона запрос активен и
+    платформа не считает приложение простаивающим. Повторный вызов безопасен.
+    """
+    secret = request.app.state.digest_secret
+    if not secret:
+        raise HTTPException(status_code=503, detail="DIGEST_TRIGGER_SECRET is not set")
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(status_code=403, detail="bad token")
+    try:
+        published = run_reported()
+    except DigestError:
+        # Подробности — в логе и в Telegram; 500 говорит планировщику о сбое.
+        raise HTTPException(status_code=500, detail="digest failed") from None
+    return {"status": "published" if published else "skipped"}
 
 
 @app.post(WEBHOOK_PATH)

@@ -3,7 +3,6 @@
 version: "3"
 
 vars:
-  PLIST: com.korney.hndigest.plist
   AGENT: '{{.HOME}}/Library/LaunchAgents/com.korney.hndigest.plist'
 
 tasks:
@@ -23,8 +22,16 @@ tasks:
     cmds:
       - HN_FRONTPAGE_COUNT=5 HN_SHOWHN_COUNT=0 uv run python -m hn_digest --dry-run
 
+  signal:
+    desc: Послать серверу сигнал собрать выпуск (нужны WEBHOOK_BASE_URL и DIGEST_TRIGGER_SECRET)
+    dotenv: [".env"]
+    cmds:
+      - >-
+        curl -fsS --max-time 600 -X POST "$WEBHOOK_BASE_URL/internal/digest"
+        -H "Authorization: Bearer $DIGEST_TRIGGER_SECRET"
+
   test:
-    desc: Юнит-тесты (чистая логика, без сети/claude/telegram)
+    desc: Юнит-тесты (чистая логика, без сети/Claude API/telegram)
     cmds:
       - uv run pytest
 
@@ -52,14 +59,9 @@ tasks:
       - uv run pytest
 
   health:
-    desc: Самопроверка окружения (claude, креды, каталог state)
+    desc: Самопроверка окружения (ключи и база)
     cmds:
       - uv run python -m hn_digest --health
-
-  usage:
-    desc: Сводка расхода токенов/цены курации (state/usage.jsonl)
-    cmds:
-      - uv run python -m hn_digest.usage_report
 
   # ── Бот + БД (Neon) ──────────────────────────────────────────────
   bot:dev:
@@ -82,21 +84,8 @@ tasks:
     cmds:
       - uv run alembic revision --autogenerate -m "{{.CLI_ARGS}}"
 
-  install:
-    desc: Поставить автозапуск в 9:00 (launchd)
-    cmds:
-      - cp {{.PLIST}} {{.AGENT}}
-      - launchctl unload {{.AGENT}} 2>/dev/null || true
-      - launchctl load {{.AGENT}}
-      - launchctl list | grep hndigest || true
-
   uninstall:
-    desc: Убрать автозапуск
+    desc: Снять старый автозапуск с Mac (launchd)
     cmds:
       - launchctl unload {{.AGENT}} 2>/dev/null || true
       - rm -f {{.AGENT}}
-
-  logs:
-    desc: Хвост логов launchd
-    cmds:
-      - tail -f hn_digest.log hn_digest.err

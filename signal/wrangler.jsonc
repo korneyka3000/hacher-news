@@ -1,0 +1,14 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "hn-digest-signal",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  // Публичный адрес не нужен: Worker работает только по расписанию.
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // UTC. Зимой сработает 7:00 и 7:15, летом 6:00 и 6:15 — это 9:00 и 9:15 местного.
+  "triggers": { "crons": ["0,15 6,7 * * *"] },
+  "vars": { "TIME_ZONE": "Europe/Vilnius", "LOCAL_HOUR": 9 }
+  // Секреты: DIGEST_URL (https://<сервер>/internal/digest) и DIGEST_TRIGGER_SECRET.
+}

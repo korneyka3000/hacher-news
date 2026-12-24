@@ -1,19 +1,12 @@
-"""Юнит-тесты чистой логики (без сети, claude и Telegram).
+"""Юнит-тесты чистой логики (без сети, Claude API и Telegram).
 
 Запуск: `uv run pytest`
 """
 
 from __future__ import annotations
 
-import json
-from datetime import datetime
-from pathlib import Path
-
-from hn_digest.curation import _extract_json_array, _parse_envelope, _record_usage
-from hn_digest.dedup import SeenStore
 from hn_digest.formatting import SEP, build_messages
 from hn_digest.models import CuratedItem, Story
-from hn_digest.scheduling import is_within_window
 from hn_digest.sources import _clean_text, _extract_meta_context
 
 
@@ -42,68 +35,6 @@ def mk_item(i: int, **over) -> CuratedItem:
     }
     raw.update(over)
     return CuratedItem.from_claude(raw, mk_story(i))
-
-
-# --------------------------------------------------------------------------- #
-# dedup
-# --------------------------------------------------------------------------- #
-
-
-def test_dedup_filters_sent_and_persists(tmp_path: Path):
-    p = tmp_path / "seen.json"
-    store = SeenStore(p, ttl_days=30)
-    stories = [mk_story(i) for i in range(5)]
-    assert len(store.filter_new(stories)) == 5
-
-    store.mark_sent([mk_item(i) for i in range(3)])
-    assert p.exists()
-
-    # новый инстанс читает состояние с диска
-    reloaded = SeenStore(p, ttl_days=30)
-    fresh_ids = {s.id for s in reloaded.filter_new(stories)}
-    assert fresh_ids == {"3", "4"}
-
-
-def test_dedup_ttl_prune(tmp_path: Path):
-    p = tmp_path / "seen.json"
-    p.write_text(json.dumps({"999": 0.0}))  # запись из эпохи Unix — заведомо протухла
-    store = SeenStore(p, ttl_days=30)
-    store.mark_sent([])  # триггерит prune + save
-    assert "999" not in json.loads(p.read_text())
-
-
-def test_dry_run_does_not_mark(tmp_path: Path):
-    # mark_sent НЕ вызывается в dry-run — проверяем на уровне контракта store:
-    p = tmp_path / "seen.json"
-    store = SeenStore(p, ttl_days=30)
-    store.filter_new([mk_story(1)])  # только чтение
-    assert not p.exists(), "чтение не должно создавать файл состояния"
-
-
-# --------------------------------------------------------------------------- #
-# curation (парсинг ответа модели)
-# --------------------------------------------------------------------------- #
-
-
-def test_extract_json_from_fences():
-    raw = '```json\n[{"id":"1","title_ru":"X"}]\n```'
-    parsed = _extract_json_array(raw)
-    assert parsed == [{"id": "1", "title_ru": "X"}]
-
-
-def test_extract_json_embedded_in_text():
-    raw = 'Вот результат: [{"id":"2"}] надеюсь помог'
-    assert _extract_json_array(raw) == [{"id": "2"}]
-
-
-def test_extract_json_garbage_returns_empty():
-    assert _extract_json_array("совсем не json") == []
-
-
-def test_curated_item_enriched_from_story():
-    ci = mk_item(7)
-    assert ci.points == 107
-    assert ci.hn_url.endswith("id=7")
 
 
 # --------------------------------------------------------------------------- #
@@ -196,78 +127,3 @@ def test_extract_meta_context_prefers_longest_description():
 
 def test_extract_meta_context_empty_when_no_description():
     assert _extract_meta_context("<html><head><title>X</title></head></html>") == ""
-
-
-# --------------------------------------------------------------------------- #
-# scheduling (гард окна запуска)
-# --------------------------------------------------------------------------- #
-
-
-def test_within_window_at_target():
-    now = datetime(2026, 7, 10, 9, 0)
-    assert is_within_window(now, 9, 0, 90) is True
-
-
-def test_within_window_before_target():
-    now = datetime(2026, 7, 10, 7, 30)  # раньше цели — ручной ранний прогон ок
-    assert is_within_window(now, 9, 0, 90) is True
-
-
-def test_within_window_inside_edge():
-    now = datetime(2026, 7, 10, 10, 30)  # ровно 9:00 + 90 мин
-    assert is_within_window(now, 9, 0, 90) is True
-
-
-def test_outside_window_late_wake():
-    now = datetime(2026, 7, 10, 15, 0)  # проснулись днём — пропуск
-    assert is_within_window(now, 9, 0, 90) is False
-
-
-# --------------------------------------------------------------------------- #
-# curation: конверт --output-format json + леджер usage
-# --------------------------------------------------------------------------- #
-
-
-def test_parse_envelope_extracts_result_and_usage():
-    envelope = json.dumps(
-        {
-            "result": '[{"id":"1","title_ru":"X"}]',
-            "usage": {"input_tokens": 120, "output_tokens": 30},
-            "total_cost_usd": 0.0123,
-            "duration_ms": 4567,
-        }
-    )
-    text, usage, cost, duration = _parse_envelope(envelope)
-    assert _extract_json_array(text) == [{"id": "1", "title_ru": "X"}]
-    assert usage["input_tokens"] == 120
-    assert cost == 0.0123
-    assert duration == 4567
-
-
-def test_parse_envelope_falls_back_on_raw_text():
-    # Старый CLI / текстовый режим: не-конверт трактуется как сырой ответ.
-    text, usage, cost, duration = _parse_envelope('[{"id":"2"}]')
-    assert _extract_json_array(text) == [{"id": "2"}]
-    assert usage == {} and cost is None and duration is None
-
-    text2, usage2, _, _ = _parse_envelope("совсем не json")
-    assert text2 == "совсем не json" and usage2 == {}
-
-
-def test_record_usage_appends_jsonl(tmp_path: Path):
-    p = tmp_path / "usage.jsonl"
-    _record_usage(
-        p,
-        candidates=5,
-        selected=2,
-        usage={"input_tokens": 100, "output_tokens": 20},
-        cost=0.01,
-        duration=999,
-    )
-    _record_usage(p, candidates=3, selected=0, usage={}, cost=None, duration=None)
-    lines = p.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    first = json.loads(lines[0])
-    assert first["candidates"] == 5 and first["selected"] == 2
-    assert first["input_tokens"] == 100 and first["cost_usd"] == 0.01
-    assert "ts" in first

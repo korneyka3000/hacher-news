@@ -22,6 +22,8 @@ def setup_logging(level: int = logging.INFO) -> None:
     root = logging.getLogger()
     root.setLevel(level)
     root.addHandler(handler)
+    # httpx на INFO пишет полный URL запроса, а в URL Bot API лежит токен бота.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     _CONFIGURED = True
 
 

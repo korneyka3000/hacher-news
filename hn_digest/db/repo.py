@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
-from sqlalchemy import and_, distinct, func, select
+from sqlalchemy import and_, distinct, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import CuratedItem
-from .models import Post, UserPost
+from .models import DigestRun, Post, UserPost
 
 # Поля поста, которые перезаписываем при повторной курации того же дня.
 _UPSERT_FIELDS = (
@@ -55,6 +55,50 @@ async def insert_digest(session: AsyncSession, items: list[CuratedItem], digest_
     await session.execute(stmt)
 
 
+async def load_digest(session: AsyncSession, digest_date: date) -> list[CuratedItem]:
+    """Сохранённый выпуск за дату в исходном порядке (пусто, если его нет)."""
+    return [
+        CuratedItem(id=p.hn_id, **{f: getattr(p, f) for f in _UPSERT_FIELDS if f != "position"})
+        for p in await get_posts_for_date(session, digest_date)
+    ]
+
+
+async def claim_run(session: AsyncSession, digest_date: date, lease: timedelta) -> bool:
+    """Атомарно захватывает день. False — выпуск готов или его собирает другой прогон.
+
+    Захват старше `lease` считается брошенным: процесс могли остановить на середине.
+    """
+    stmt = (
+        pg_insert(DigestRun)
+        .values(digest_date=digest_date, claimed_at=func.now())
+        .on_conflict_do_update(
+            index_elements=["digest_date"],
+            set_={"claimed_at": func.now()},
+            where=and_(
+                DigestRun.finished_at.is_(None),
+                or_(DigestRun.claimed_at.is_(None), DigestRun.claimed_at < func.now() - lease),
+            ),
+        )
+        .returning(DigestRun.digest_date)
+    )
+    return await session.scalar(stmt) is not None
+
+
+async def finish_run(session: AsyncSession, digest_date: date) -> None:
+    await session.execute(
+        update(DigestRun).where(DigestRun.digest_date == digest_date).values(finished_at=func.now())
+    )
+
+
+async def release_run(session: AsyncSession, digest_date: date) -> None:
+    """Освобождает день после сбоя, чтобы повторный сигнал сработал сразу."""
+    await session.execute(
+        update(DigestRun)
+        .where(DigestRun.digest_date == digest_date, DigestRun.finished_at.is_(None))
+        .values(claimed_at=None)
+    )
+
+
 async def list_dates(
     session: AsyncSession, user_id: int, limit: int, offset: int
 ) -> list[tuple[date, int, int]]:
@@ -86,6 +130,11 @@ async def count_dates(session: AsyncSession) -> int:
 async def get_posts_for_date(session: AsyncSession, digest_date: date) -> list[Post]:
     stmt = select(Post).where(Post.digest_date == digest_date).order_by(Post.position)
     return list(await session.scalars(stmt))
+
+
+async def hn_ids_since(session: AsyncSession, since: date) -> set[str]:
+    """hn_id всех историй, опубликованных начиная с даты `since` (антидубли)."""
+    return set(await session.scalars(select(Post.hn_id).where(Post.digest_date >= since)))
 
 
 async def latest_date(session: AsyncSession) -> date | None:
