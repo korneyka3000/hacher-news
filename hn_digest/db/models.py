@@ -57,6 +57,19 @@ class DigestRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class User(Base):
+    """Читатель бота. Имя и username намеренно не храним."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # NULL — подписан. Ставится и по /stop, и когда человек заблокировал бота.
+    unsubscribed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Последний выпуск, о котором сообщили: повтор рассылки не пришлёт его дважды.
+    notified_date: Mapped[date | None] = mapped_column(Date)
+
+
 class UserPost(Base):
     """Личное состояние пользователя по посту: просмотрено / сохранено.
 

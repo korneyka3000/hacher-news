@@ -11,6 +11,7 @@ import pytest
 from hn_digest import pipeline
 from hn_digest.config import Settings
 from hn_digest.models import CuratedItem, Story
+from hn_digest.telegram import TelegramError
 
 SETTINGS = cast(
     Settings,
@@ -18,7 +19,6 @@ SETTINGS = cast(
         database_url="postgresql://stub/db",
         telegram_bot_token="TOK",
         telegram_chat_id="CHAT",
-        bot_allowed_user_ids=frozenset({1}),
         seen_ttl_days=30,
         enrich_top_n=0,
         require_telegram=lambda: None,
@@ -179,8 +179,10 @@ def test_db_retries_give_up(monkeypatch):
     assert len(calls) == pipeline.DB_ATTEMPTS
 
 
-def test_notification_failure_for_one_user_does_not_stop_others(monkeypatch):
-    sent: list[int] = []
+@pytest.fixture
+def broadcast(monkeypatch):
+    """Рассылка с подменёнными Telegram и БД: `errors[uid]` — ошибки по очереди."""
+    state = SimpleNamespace(errors={}, sent=[], done=[], gone=[], slept=[], users=[1, 2, 3])
 
     class Client:
         def __init__(self, *a): ...
@@ -189,16 +191,65 @@ def test_notification_failure_for_one_user_does_not_stop_others(monkeypatch):
             return "Bot"
 
         def send(self, text, *, chat_id, reply_markup):
-            if chat_id == 1:
-                raise RuntimeError("blocked")
-            sent.append(chat_id)
+            if state.errors.get(chat_id):
+                raise state.errors[chat_id].pop(0)
+            state.sent.append(chat_id)
 
-    settings = cast(
-        Settings,
-        SimpleNamespace(
-            telegram_bot_token="T", telegram_chat_id="C", bot_allowed_user_ids=frozenset({1, 2})
-        ),
-    )
+    def save(settings, done, gone, today):
+        state.done += done
+        state.gone += gone
+
     monkeypatch.setattr(pipeline, "TelegramClient", Client)
-    pipeline._notify_subscribers(settings, [_item(1)], date(2026, 12, 24))
-    assert sent == [2]
+    monkeypatch.setattr(pipeline, "_load_recipients", lambda *a: state.users)
+    monkeypatch.setattr(pipeline, "_save_delivery", save)
+    monkeypatch.setattr(pipeline.time, "sleep", state.slept.append)
+    state.run = lambda: pipeline._notify_subscribers(SETTINGS, [_item(1)], date(2026, 12, 25))
+    return state
+
+
+def _tg_error(code: int, description: str = "", **parameters) -> TelegramError:
+    return TelegramError({"error_code": code, "description": description, "parameters": parameters})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _tg_error(403, "Forbidden: bot was blocked by the user"),
+        _tg_error(400, "Bad Request: chat not found"),
+    ],
+)
+def test_unreachable_reader_is_unsubscribed(broadcast, error):
+    broadcast.errors = {1: [error]}
+    broadcast.run()
+    assert (broadcast.done, broadcast.gone) == ([2, 3], [1])
+
+
+def test_rate_limit_waits_and_resends(broadcast):
+    broadcast.errors = {2: [_tg_error(429, retry_after=3)]}
+    broadcast.run()
+    assert broadcast.slept == [3]
+    assert broadcast.done == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError("net"), _tg_error(502), _tg_error(429, retry_after=900)]
+)
+def test_temporary_failure_delivers_the_rest_and_asks_for_retry(broadcast, error):
+    broadcast.errors = {1: [error]}
+    with pytest.raises(RuntimeError, match="1 из 3"):
+        broadcast.run()
+    assert (broadcast.done, broadcast.gone) == ([2, 3], [])
+
+
+def test_permanent_rejection_does_not_block_the_day(broadcast):
+    broadcast.errors = {1: [_tg_error(400, "Bad Request: something")]}
+    broadcast.run()
+    assert (broadcast.done, broadcast.gone) == ([2, 3], [])
+
+
+def test_delivery_is_saved_in_batches(broadcast, monkeypatch):
+    sizes: list[int] = []
+    broadcast.users = list(range(60))
+    monkeypatch.setattr(pipeline, "_save_delivery", lambda s, done, *a: sizes.append(len(done)))
+    broadcast.run()
+    assert sizes == [25, 25, 10]

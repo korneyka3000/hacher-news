@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
@@ -28,19 +29,50 @@ from .render import render_card
 
 router = Router()
 
+# Подписка и карточки личные, поэтому в группах бот молчит.
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+
 _MENU_TEXT = "🗞 <b>HN Digest</b>\nЧто показать?"
+_WELCOME = (
+    "🗞 <b>HN Digest</b>\n"
+    "Раз в день присылаю лучшее с Hacker News, коротко и на русском.\n"
+    "Подписка включена, отписаться: /stop"
+)
+_GOODBYE = (
+    "Больше не присылаю уведомления. Выпуски и сохранённое остаются в /menu, "
+    "вернуть подписку: /start"
+)
 _EMPTY = "Пока пусто — дайджест ещё не сохранён. Загляни позже. 🙂"
 
 
 # ── Команды ──────────────────────────────────────────────────────────────
 @router.message(CommandStart())
-@router.message(Command("menu"))
 async def cmd_start(message: Message, command: CommandObject, session: AsyncSession) -> None:
-    # Deep-link `/start latest` (из уведомления пайплайна) → сразу карточки.
-    if command.args == "latest" and message.from_user is not None:
-        await _send_latest(message, session, message.from_user.id)
+    if message.from_user is None:
         return
+    user_id = message.from_user.id
+    # Deep-link `/start latest` (кнопка уведомления) → сразу карточки. Новичка
+    # (ему переслали уведомление) подписываем, но отписку не отменяем: человек
+    # лишь открыл старую кнопку.
+    if command.args == "latest":
+        await repo.add_user(session, user_id)
+        await _send_latest(message, session, user_id)
+        return
+    await repo.subscribe(session, user_id)
+    await message.answer(_WELCOME, reply_markup=kb.main_menu())
+
+
+@router.message(Command("menu"))
+async def cmd_menu(message: Message) -> None:
     await message.answer(_MENU_TEXT, reply_markup=kb.main_menu())
+
+
+@router.message(Command("stop"))
+async def cmd_stop(message: Message, session: AsyncSession) -> None:
+    if message.from_user is None:
+        return
+    await repo.unsubscribe(session, [message.from_user.id])
+    await message.answer(_GOODBYE)
 
 
 async def _send_latest(message: Message, session: AsyncSession, user_id: int) -> None:
