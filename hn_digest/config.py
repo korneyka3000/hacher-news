@@ -25,16 +25,6 @@ def load_env(env_path: Path | None = None) -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-def _parse_ids(raw: str) -> frozenset[int]:
-    """Разбирает CSV из Telegram user_id в множество int, игнорируя мусор."""
-    ids: set[int] = set()
-    for part in raw.replace(";", ",").split(","):
-        part = part.strip()
-        if part.lstrip("-").isdigit():
-            ids.add(int(part))
-    return frozenset(ids)
-
-
 @dataclass(slots=True)
 class Settings:
     telegram_bot_token: str
@@ -48,7 +38,6 @@ class Settings:
     seen_ttl_days: int
     # Бот + БД:
     database_url: str
-    bot_allowed_user_ids: frozenset[int]
     webhook_base_url: str
     webhook_secret: str
     digest_trigger_secret: str
@@ -67,7 +56,6 @@ class Settings:
             enrich_top_n=int(os.environ.get("ENRICH_TOP_N", "25")),
             seen_ttl_days=int(os.environ.get("SEEN_TTL_DAYS", "30")),
             database_url=os.environ.get("DATABASE_URL", "").strip(),
-            bot_allowed_user_ids=_parse_ids(os.environ.get("BOT_ALLOWED_USER_IDS", "")),
             webhook_base_url=os.environ.get("WEBHOOK_BASE_URL", "").strip().rstrip("/"),
             webhook_secret=os.environ.get("WEBHOOK_SECRET", "").strip(),
             digest_trigger_secret=os.environ.get("DIGEST_TRIGGER_SECRET", "").strip(),
@@ -93,8 +81,6 @@ class Settings:
         ]
         if missing:
             raise SystemExit(f"Не заданы {', '.join(missing)} (см. .env).")
-        if not self.bot_allowed_user_ids:
-            raise SystemExit("Пустой BOT_ALLOWED_USER_IDS — некому давать доступ (см. .env).")
 
     def require_webhook(self) -> None:
         """Дополнительно к require_bot проверяет webhook-настройки (прод)."""

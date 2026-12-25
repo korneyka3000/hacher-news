@@ -13,6 +13,7 @@ from __future__ import annotations
 import hmac
 from contextlib import asynccontextmanager
 
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Update
 from fastapi import FastAPI, Header, HTTPException, Request
 
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI):
 
     engine = make_engine(settings.database_url)
     bot = create_bot(settings.telegram_bot_token)
-    dp = build_dispatcher(make_sessionmaker(engine), settings.bot_allowed_user_ids)
+    dp = build_dispatcher(make_sessionmaker(engine))
     app.state.bot = bot
     app.state.dp = dp
     app.state.secret = settings.webhook_secret
@@ -105,6 +106,11 @@ async def telegram_webhook(
         raise HTTPException(status_code=403, detail="bad secret token")
     bot = request.app.state.bot
     update = Update.model_validate(await request.json(), context={"bot": bot})
-    await request.app.state.dp.feed_update(bot, update)
-    # Всегда 200 — иначе Telegram будет ретраить доставку.
+    try:
+        await request.app.state.dp.feed_update(bot, update)
+    except TelegramAPIError as exc:
+        # Отказ Telegram (бота заблокировали, нажатие устарело) повтором не лечится,
+        # а при ответе не 200 Telegram слал бы этот апдейт снова и снова.
+        # Сбой БД сюда не попадает: он даёт 500, и повтор доставки как раз поможет.
+        log.warning("Telegram отклонил ответ: %s", exc)
     return {"ok": True}

@@ -23,9 +23,9 @@ async def _run() -> None:
     engine = make_engine(settings.database_url)
     sessionmaker = make_sessionmaker(engine)
     bot = create_bot(settings.telegram_bot_token)
-    dp = build_dispatcher(sessionmaker, settings.bot_allowed_user_ids)
+    dp = build_dispatcher(sessionmaker)
 
-    log.info("Бот стартует в polling-режиме (доступ: %d id)", len(settings.bot_allowed_user_ids))
+    log.info("Бот стартует в polling-режиме")
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot)

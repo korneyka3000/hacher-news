@@ -26,7 +26,7 @@ from .formatting import build_messages, build_notification
 from .logging_setup import get_logger, setup_logging
 from .models import CuratedItem
 from .sources import enrich_links, fetch_candidates
-from .telegram import TelegramClient
+from .telegram import TelegramClient, TelegramError
 
 log = get_logger(__name__)
 
@@ -36,6 +36,11 @@ DB_BACKOFF = (5, 15)  # паузы между попытками обращен�
 # Заметно дольше обычного прогона (около минуты), но короче 15 минут между
 # сигналами: второй должен подхватить выпуск, если процесс умер на середине.
 CLAIM_LEASE = timedelta(minutes=12)
+
+# Отметки о доставке пишем раз в столько сообщений: столько же человек в худшем
+# случае получат повтор, если процесс умрёт посреди рассылки.
+NOTIFY_BATCH = 25
+MAX_RETRY_AFTER = 60  # сек; дольше не ждём, оставляем повторному сигналу
 
 T = TypeVar("T")
 
@@ -95,20 +100,55 @@ def _collect(settings: Settings, today: date) -> list[CuratedItem]:
 
 
 def _notify_subscribers(settings: Settings, items: list[CuratedItem], digest_date: date) -> None:
-    """Шлёт каждому из whitelist короткое уведомление с кнопкой «Открыть» в бот."""
+    """Шлёт подписчикам короткое уведомление с кнопкой «Открыть» в бот.
+
+    Отметки о доставке пишутся в БД пачками, поэтому повторный сигнал дошлёт
+    только тем, кто выпуск ещё не получил.
+    """
+    user_ids = _load_recipients(settings, digest_date)
+    if not user_ids:
+        log.info("Уведомлять некого.")
+        return
     client = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
     # Без username не собрать deep-link. Ошибку пробрасываем: повторный сигнал
     # возьмёт готовый выпуск из БД и попробует только разослать.
     username = client.get_username()
     text, markup = build_notification(digest_date, items, username)
-    delivered = 0
-    for uid in settings.bot_allowed_user_ids:
-        try:
-            client.send(text, chat_id=uid, reply_markup=markup)
-            delivered += 1
-        except Exception:  # noqa: BLE001 — напр. пользователь не нажал Start (403)
-            log.warning("Уведомление одному из получателей не доставлено.", exc_info=True)
-    log.info("Уведомлений доставлено: %s/%s", delivered, len(settings.bot_allowed_user_ids))
+
+    delivered = failed = 0
+    for start in range(0, len(user_ids), NOTIFY_BATCH):
+        done: list[int] = []
+        gone: list[int] = []
+        for uid in user_ids[start : start + NOTIFY_BATCH]:
+            try:
+                _send_waiting(client, text, uid, markup)
+                done.append(uid)
+            except Exception as exc:  # noqa: BLE001 — один получатель не мешает остальным
+                if isinstance(exc, TelegramError) and exc.unreachable:
+                    gone.append(uid)
+                    continue
+                log.warning("Уведомление одному из получателей не доставлено: %s", exc)
+                if not (isinstance(exc, TelegramError) and exc.permanent):
+                    failed += 1
+        _save_delivery(settings, done, gone, digest_date)
+        delivered += len(done)
+        if gone:
+            log.info("Отписаны недоступные получатели: %d.", len(gone))
+    log.info("Уведомлений доставлено: %s/%s", delivered, len(user_ids))
+    if failed:
+        # Сбой временный: день останется незавершённым, повторный сигнал дошлёт.
+        raise RuntimeError(f"Уведомления не доставлены: {failed} из {len(user_ids)}")
+
+
+def _send_waiting(client: TelegramClient, text: str, uid: int, markup: dict) -> None:
+    """Отправляет сообщение; при 429 один раз ждёт, сколько просит Telegram."""
+    try:
+        client.send(text, chat_id=uid, reply_markup=markup)
+    except TelegramError as exc:
+        if exc.code != 429 or exc.retry_after > MAX_RETRY_AFTER:
+            raise
+        time.sleep(exc.retry_after)
+        client.send(text, chat_id=uid, reply_markup=markup)
 
 
 def _with_session(settings: Settings, op: Callable[[AsyncSession], Awaitable[T]]) -> T:
@@ -196,6 +236,25 @@ def _save_items(settings: Settings, items: list[CuratedItem], today: date) -> No
 
     _in_db(settings, "Запись выпуска", lambda s: repo.insert_digest(s, items, today))
     log.info("В БД сохранён выпуск за %s: %d историй.", today, len(items))
+
+
+def _load_recipients(settings: Settings, today: date) -> list[int]:
+    from .db import repo
+
+    return _in_db(settings, "Чтение подписчиков", lambda s: repo.users_to_notify(s, today))
+
+
+def _save_delivery(settings: Settings, done: list[int], gone: list[int], today: date) -> None:
+    from .db import repo
+
+    async def op(session: AsyncSession) -> None:
+        if done:
+            await repo.mark_notified(session, done, today)
+        if gone:
+            await repo.unsubscribe(session, gone)
+
+    if done or gone:
+        _in_db(settings, "Отметки о доставке", op)
 
 
 def health_check() -> bool:

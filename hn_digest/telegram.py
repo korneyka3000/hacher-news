@@ -14,6 +14,26 @@ log = get_logger(__name__)
 USER_AGENT = "hn-digest/0.2"
 
 
+class TelegramError(RuntimeError):
+    """Отказ Bot API. Наследует RuntimeError: вызывающим обычно хватает текста."""
+
+    def __init__(self, body: dict) -> None:
+        super().__init__(f"Telegram отклонил сообщение: {body}")
+        self.code = int(body.get("error_code", 0))
+        self.description = str(body.get("description", ""))
+        self.retry_after = int((body.get("parameters") or {}).get("retry_after", 0))
+
+    @property
+    def unreachable(self) -> bool:
+        """Писать этому человеку нельзя: бот заблокирован, аккаунт удалён или нет чата."""
+        return self.code == 403 or "chat not found" in self.description
+
+    @property
+    def permanent(self) -> bool:
+        """Повтор того же запроса даст тот же отказ."""
+        return 400 <= self.code < 500 and self.code != 429
+
+
 class TelegramClient:
     def __init__(self, token: str, chat_id: str) -> None:
         self._base = f"https://api.telegram.org/bot{token}"
@@ -44,7 +64,7 @@ class TelegramClient:
         )
         body = resp.json()
         if not body.get("ok"):
-            raise RuntimeError(f"Telegram отклонил сообщение: {body}")
+            raise TelegramError(body)
 
     def get_username(self) -> str:
         """Возвращает @username бота (для сборки deep-link) через getMe."""

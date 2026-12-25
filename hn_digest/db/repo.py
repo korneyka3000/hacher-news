@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from sqlalchemy import and_, distinct, func, or_, select, update
+from sqlalchemy import and_, case, distinct, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import CuratedItem
-from .models import DigestRun, Post, UserPost
+from .models import DigestRun, Post, User, UserPost
 
 # Поля поста, которые перезаписываем при повторной курации того же дня.
 _UPSERT_FIELDS = (
@@ -99,6 +99,44 @@ async def release_run(session: AsyncSession, digest_date: date) -> None:
     )
 
 
+async def add_user(session: AsyncSession, user_id: int) -> None:
+    """Регистрирует нового читателя подписанным; известного не трогает."""
+    await session.execute(pg_insert(User).values(id=user_id).on_conflict_do_nothing())
+
+
+async def subscribe(session: AsyncSession, user_id: int) -> None:
+    """Регистрирует читателя или возвращает ему подписку."""
+    await session.execute(
+        pg_insert(User)
+        .values(id=user_id)
+        .on_conflict_do_update(index_elements=["id"], set_={"unsubscribed_at": None})
+    )
+
+
+async def unsubscribe(session: AsyncSession, user_ids: list[int]) -> None:
+    await session.execute(
+        update(User)
+        .where(User.id.in_(user_ids), User.unsubscribed_at.is_(None))
+        .values(unsubscribed_at=func.now())
+    )
+
+
+async def users_to_notify(session: AsyncSession, digest_date: date) -> list[int]:
+    """Подписчики, которым о выпуске за эту дату ещё не сообщали."""
+    stmt = (
+        select(User.id)
+        .where(User.unsubscribed_at.is_(None), User.notified_date.is_distinct_from(digest_date))
+        .order_by(User.created_at, User.id)
+    )
+    return list(await session.scalars(stmt))
+
+
+async def mark_notified(session: AsyncSession, user_ids: list[int], digest_date: date) -> None:
+    await session.execute(
+        update(User).where(User.id.in_(user_ids)).values(notified_date=digest_date)
+    )
+
+
 async def list_dates(
     session: AsyncSession, user_id: int, limit: int, offset: int
 ) -> list[tuple[date, int, int]]:
@@ -178,27 +216,33 @@ async def get_state(session: AsyncSession, user_id: int, post_id: int) -> tuple[
 
 async def mark_viewed(session: AsyncSession, user_id: int, post_id: int) -> bool:
     """Помечает просмотренным. True — если это первый просмотр (для бейджа 🆕)."""
-    up = await session.get(UserPost, (user_id, post_id))
-    if up is None:
-        session.add(UserPost(user_id=user_id, post_id=post_id, viewed_at=func.now()))
-        return True
-    if up.viewed_at is None:
-        up.viewed_at = func.now()
-        return True
-    return False
+    # Одним запросом: два быстрых нажатия приходят параллельно, и схема
+    # «прочитать, потом вставить» упала бы на первичном ключе.
+    stmt = (
+        pg_insert(UserPost)
+        .values(user_id=user_id, post_id=post_id, viewed_at=func.now())
+        .on_conflict_do_update(
+            index_elements=["user_id", "post_id"],
+            set_={"viewed_at": func.now()},
+            where=UserPost.viewed_at.is_(None),
+        )
+        .returning(UserPost.post_id)
+    )
+    return await session.scalar(stmt) is not None
 
 
 async def toggle_saved(session: AsyncSession, user_id: int, post_id: int) -> bool:
     """Переключает сохранение. Возвращает новое состояние (True — сохранено)."""
-    up = await session.get(UserPost, (user_id, post_id))
-    if up is None:
-        session.add(UserPost(user_id=user_id, post_id=post_id, saved_at=func.now()))
-        return True
-    if up.saved_at is None:
-        up.saved_at = func.now()
-        return True
-    up.saved_at = None
-    return False
+    stmt = (
+        pg_insert(UserPost)
+        .values(user_id=user_id, post_id=post_id, saved_at=func.now())
+        .on_conflict_do_update(
+            index_elements=["user_id", "post_id"],
+            set_={"saved_at": case((UserPost.saved_at.is_(None), func.now()), else_=None)},
+        )
+        .returning(UserPost.saved_at)
+    )
+    return await session.scalar(stmt) is not None
 
 
 async def list_saved(session: AsyncSession, user_id: int, limit: int, offset: int) -> list[Post]:
