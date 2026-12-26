@@ -11,6 +11,7 @@ import pytest
 from hn_digest import pipeline
 from hn_digest.config import Settings
 from hn_digest.models import CuratedItem, Story
+from hn_digest.pricing import Usage
 from hn_digest.telegram import TelegramError
 
 SETTINGS = cast(
@@ -51,7 +52,7 @@ def steps(monkeypatch):
     log: list[str] = []
 
     def step(name, result=None):
-        def fake(*args):
+        def fake(*args, **kwargs):
             log.append(name)
             return result
 
@@ -74,7 +75,7 @@ def steps(monkeypatch):
 
 
 def _fail(monkeypatch, name: str, exc: BaseException) -> None:
-    def boom(*args):
+    def boom(*args, **kwargs):
         raise exc
 
     monkeypatch.setattr(pipeline, name, boom)
@@ -109,7 +110,7 @@ def test_retry_after_save_only_notifies(steps, monkeypatch):
 
 
 def test_empty_selection_finishes_the_day_silently(steps, monkeypatch):
-    monkeypatch.setattr(pipeline, "curate", lambda *a: [])
+    monkeypatch.setattr(pipeline, "curate", lambda *a, **kw: [])
     assert pipeline.run() is True
     assert "_notify_subscribers" not in steps
     assert steps[-1] == "_finish"
@@ -134,12 +135,28 @@ def test_no_tokens_spent_when_history_unavailable(steps, monkeypatch):
 def test_only_unpublished_stories_are_curated(steps, monkeypatch):
     curated: list[Story] = []
     monkeypatch.setattr(pipeline, "_load_seen", lambda *a: {"1"})
-    monkeypatch.setattr(pipeline, "curate", lambda c, s: curated.extend(c) or [])
+    monkeypatch.setattr(pipeline, "curate", lambda c, s, **kw: curated.extend(c) or [])
     pipeline.run()
     assert [s.id for s in curated] == ["2"]
 
 
-def test_preview_changes_nothing(steps, capsys):
+def test_usage_failure_does_not_break_the_issue(steps, monkeypatch):
+    def curate(c, s, on_usage):
+        on_usage([Usage("claude-opus-5-6", 1, 1, None)])
+        return [_item(1)]
+
+    monkeypatch.setattr(pipeline, "curate", curate)
+    _fail(monkeypatch, "_with_session", RuntimeError("relation api_usage does not exist"))
+    assert pipeline.run() is True
+    assert steps[-1] == "_finish"
+
+
+def test_preview_changes_nothing(steps, monkeypatch, capsys):
+    def curate(c, s, on_usage):
+        assert on_usage is None
+        return [_item(1)]
+
+    monkeypatch.setattr(pipeline, "curate", curate)
     pipeline.preview()
     assert "T1" in capsys.readouterr().out
     assert not {"_claim", "_save_items", "_notify_subscribers", "_finish"} & set(steps)

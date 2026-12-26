@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    Numeric,
     Text,
     UniqueConstraint,
     func,
@@ -55,6 +57,21 @@ class DigestRun(Base):
     digest_date: Mapped[date] = mapped_column(Date, primary_key=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ApiUsage(Base):
+    """Расход на Claude API: строка на каждую попытку модели, включая неудачные выпуски."""
+
+    __tablename__ = "api_usage"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    digest_date: Mapped[date] = mapped_column(Date)
+    model: Mapped[str] = mapped_column(Text)
+    input_tokens: Mapped[int] = mapped_column(Integer)
+    output_tokens: Mapped[int] = mapped_column(Integer)
+    # Цена на момент запроса: смена прайса не переписывает историю. NULL — неизвестна.
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
 
 
 class User(Base):

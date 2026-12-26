@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
 
@@ -15,6 +16,7 @@ from hn_digest import logging_setup
 from hn_digest.config import Settings
 from hn_digest.curation import curate
 from hn_digest.models import Story
+from hn_digest.pricing import Usage
 
 SETTINGS = cast(Settings, SimpleNamespace(claude_model="claude-opus-5-6"))
 
@@ -44,7 +46,7 @@ def _raw(i: int, title: str = "Заголовок") -> dict:
     }
 
 
-def _sse(text: str, stop_reason: str) -> bytes:
+def _sse(text: str, stop_reason: str, usage: dict | None = None) -> bytes:
     """Минимальный поток событий Messages API."""
     message = {
         "id": "msg_1",
@@ -72,7 +74,7 @@ def _sse(text: str, stop_reason: str) -> bytes:
         {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {"output_tokens": 5},
+            "usage": {"output_tokens": 5, **(usage or {})},
         },
         {"type": "message_stop"},
     ]
@@ -82,7 +84,11 @@ def _sse(text: str, stop_reason: str) -> bytes:
 
 
 def _client(
-    text: str = "", stop_reason: str = "end_turn", status: int = 200, requests: list | None = None
+    text: str = "",
+    stop_reason: str = "end_turn",
+    status: int = 200,
+    requests: list | None = None,
+    usage: dict | None = None,
 ) -> anthropic.Anthropic:
     """Настоящий клиент SDK поверх подставного транспорта."""
 
@@ -93,7 +99,9 @@ def _client(
             error = {"type": "error", "error": {"type": "x", "message": "credit balance too low"}}
             return httpx2.Response(status, json=error)
         return httpx2.Response(
-            200, content=_sse(text, stop_reason), headers={"content-type": "text/event-stream"}
+            200,
+            content=_sse(text, stop_reason, usage),
+            headers={"content-type": "text/event-stream"},
         )
 
     return anthropic.Anthropic(
@@ -136,6 +144,36 @@ def test_no_candidates_makes_no_request():
 def test_incomplete_answer_is_an_error(stop_reason):
     with pytest.raises(SystemExit, match=stop_reason):
         curate([_story(1)], SETTINGS, _client('{"items": []}', stop_reason))
+
+
+def test_failed_answer_is_still_counted():
+    spent: list[Usage] = []
+    with pytest.raises(SystemExit):
+        curate([_story(1)], SETTINGS, _client("", "max_tokens"), on_usage=spent.extend)
+    # 10 × $4/M + 5 × $20/M
+    assert spent == [Usage("claude-opus-5-6", 10, 5, Decimal("0.00014"))]
+
+
+def test_fallback_attempts_are_priced_separately():
+    base = {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation": None}
+    iterations = [
+        {"type": "message", "input_tokens": 1000, "output_tokens": 0, **base},
+        {
+            "type": "fallback_message",
+            "model": "claude-new",
+            "input_tokens": 1000,
+            "output_tokens": 50,
+            **base,
+        },
+    ]
+    iterations[0]["model"] = "claude-opus-5-6"
+    client = _client('{"items": []}', usage={"iterations": iterations})
+    spent: list[Usage] = []
+    curate([_story(1)], SETTINGS, client, on_usage=spent.extend)
+    assert spent == [
+        Usage("claude-opus-5-6", 1000, 0, Decimal("0.004")),
+        Usage("claude-new", 1000, 50, None),  # цена неизвестна — это не ноль
+    ]
 
 
 def test_broken_json_is_an_error_not_an_empty_digest():

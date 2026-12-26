@@ -23,7 +23,7 @@ async def _run() -> None:
     engine = make_engine(settings.database_url)
     sessionmaker = make_sessionmaker(engine)
     bot = create_bot(settings.telegram_bot_token)
-    dp = build_dispatcher(sessionmaker)
+    dp = build_dispatcher(sessionmaker, settings.telegram_chat_id)
 
     log.info("Бот стартует в polling-режиме")
     try:

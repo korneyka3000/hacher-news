@@ -25,6 +25,7 @@ from .curation import curate
 from .formatting import build_messages, build_notification
 from .logging_setup import get_logger, setup_logging
 from .models import CuratedItem
+from .pricing import Usage
 from .sources import enrich_links, fetch_candidates
 from .telegram import TelegramClient, TelegramError
 
@@ -63,7 +64,7 @@ def run() -> bool:
         # Выпуск мог сохраниться в прошлый раз, а уведомление — не уйти.
         items = _load_items(settings, today)
         if not items:
-            items = _collect(settings, today)
+            items = _collect(settings, today, lambda usage: _save_usage(settings, usage, today))
             if items:
                 _save_items(settings, items, today)
         if items:
@@ -87,14 +88,16 @@ def preview() -> None:
     print(f"\n[dry-run] сообщений: {len(messages)}, историй к отправке: {len(items)}")
 
 
-def _collect(settings: Settings, today: date) -> list[CuratedItem]:
+def _collect(
+    settings: Settings, today: date, on_usage: Callable[[list[Usage]], None] | None = None
+) -> list[CuratedItem]:
     """Сбор и курация. Антидубли читаем первыми: без БД токены тратить незачем."""
     seen = _load_seen(settings, today)
     candidates = fetch_candidates(settings)
     fresh = [s for s in candidates if s.id not in seen]
     # Обогащаем ТОЛЬКО свежие истории — не тратим сеть на будущие дубли.
     enrich_links(fresh, settings.enrich_top_n)
-    items = curate(fresh, settings)
+    items = curate(fresh, settings, on_usage=on_usage)
     log.info("Итог: кандидатов=%s, свежих=%s, отобрано=%s", len(candidates), len(fresh), len(items))
     return items
 
@@ -236,6 +239,16 @@ def _save_items(settings: Settings, items: list[CuratedItem], today: date) -> No
 
     _in_db(settings, "Запись выпуска", lambda s: repo.insert_digest(s, items, today))
     log.info("В БД сохранён выпуск за %s: %d историй.", today, len(items))
+
+
+def _save_usage(settings: Settings, usage: list[Usage], today: date) -> None:
+    """Пишет расход. Статистика не стоит выпуска, поэтому сбой здесь только логируется."""
+    from .db import repo
+
+    try:
+        _in_db(settings, "Запись расхода", lambda s: repo.add_usage(s, today, usage))
+    except Exception:  # noqa: BLE001
+        log.warning("Расход за %s не сохранён.", today)
 
 
 def _load_recipients(settings: Settings, today: date) -> list[int]:
