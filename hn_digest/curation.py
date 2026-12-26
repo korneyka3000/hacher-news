@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable
 from typing import Any
 
 import anthropic
@@ -11,6 +12,7 @@ import anthropic
 from .config import Settings
 from .logging_setup import get_logger
 from .models import CuratedItem, Story
+from .pricing import Usage, usage_from_message
 
 log = get_logger(__name__)
 
@@ -71,15 +73,23 @@ CURATION_PROMPT = """\
 
 
 def curate(
-    candidates: list[Story], settings: Settings, client: anthropic.Anthropic | None = None
+    candidates: list[Story],
+    settings: Settings,
+    client: anthropic.Anthropic | None = None,
+    on_usage: Callable[[list[Usage]], None] | None = None,
 ) -> list[CuratedItem]:
-    """Прогоняет кандидатов через Claude API и возвращает отобранные элементы."""
+    """Прогоняет кандидатов через Claude API и возвращает отобранные элементы.
+
+    `on_usage` получает расход до разбора ответа: негодный ответ тоже оплачен.
+    """
     if not candidates:
         return []
 
     payload = json.dumps([dataclasses.asdict(s) for s in candidates], ensure_ascii=False)
     log.info("Запуск курации: %s (кандидатов: %s)", settings.claude_model, len(candidates))
     message = _request(client, settings.claude_model, payload)
+    if on_usage is not None:
+        on_usage(usage_from_message(message))
     raw_items = _parse_response(message)
 
     by_id = {s.id: s for s in candidates}

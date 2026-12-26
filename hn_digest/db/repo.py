@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 
 from sqlalchemy import and_, case, distinct, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import CuratedItem
-from .models import DigestRun, Post, User, UserPost
+from ..pricing import Usage
+from .models import ApiUsage, DigestRun, Post, User, UserPost
 
 # Поля поста, которые перезаписываем при повторной курации того же дня.
 _UPSERT_FIELDS = (
@@ -97,6 +100,37 @@ async def release_run(session: AsyncSession, digest_date: date) -> None:
         .where(DigestRun.digest_date == digest_date, DigestRun.finished_at.is_(None))
         .values(claimed_at=None)
     )
+
+
+@dataclass(slots=True, frozen=True)
+class DailySpend:
+    """Расход на выпуск одного дня. unpriced — сколько попыток осталось без цены."""
+
+    digest_date: date
+    input_tokens: int
+    output_tokens: int
+    cost_usd: Decimal
+    unpriced: int
+
+
+async def add_usage(session: AsyncSession, digest_date: date, usage: list[Usage]) -> None:
+    session.add_all([ApiUsage(digest_date=digest_date, **asdict(u)) for u in usage])
+
+
+async def daily_spend(session: AsyncSession) -> list[DailySpend]:
+    """Расход по дням, свежие сверху. Строк мало: одна на день."""
+    stmt = (
+        select(
+            ApiUsage.digest_date,
+            func.sum(ApiUsage.input_tokens),
+            func.sum(ApiUsage.output_tokens),
+            func.coalesce(func.sum(ApiUsage.cost_usd), 0),
+            func.count().filter(ApiUsage.cost_usd.is_(None)),
+        )
+        .group_by(ApiUsage.digest_date)
+        .order_by(ApiUsage.digest_date.desc())
+    )
+    return [DailySpend(*row) for row in await session.execute(stmt)]
 
 
 async def add_user(session: AsyncSession, user_id: int) -> None:

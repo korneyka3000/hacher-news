@@ -6,6 +6,10 @@ import html
 from datetime import date
 
 from ..db.models import Post
+from ..db.repo import DailySpend
+
+SPEND_DAYS = 7  # сколько последних выпусков показать в /stats
+_CONSOLE_COST_URL = "https://platform.claude.com/spending/cost"
 
 _MONTHS_RU = (
     "янв",
@@ -64,6 +68,40 @@ def render_card(post: Post, idx: int, total: int, is_new: bool) -> str:
         parts.append(f"Вердикт: {_esc(post.verdict)}")
     parts.append(f"👍 {post.points} · 💬 {post.num_comments}")
     return "\n".join(parts)
+
+
+def _tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k"
+
+
+def render_spend(days: list[DailySpend], today: date) -> str:
+    """Сводка расходов для /stats. `days` — свежие сверху."""
+    lines = ["💳 <b>Расходы на Claude API</b>"]
+    if days:
+        total = sum(d.cost_usd for d in days)
+        month = sum(
+            d.cost_usd
+            for d in days
+            if (d.digest_date.year, d.digest_date.month) == (today.year, today.month)
+        )
+        avg = total / len(days)
+        lines += [
+            f"За {_MONTHS_RU[today.month - 1]} {today.year}: <b>${month:.2f}</b>",
+            f"Всего с {fmt_date(days[-1].digest_date)}: ${total:.2f}",
+            f"В среднем за выпуск: ${avg:.2f}, это около ${avg * 30:.2f} за 30 дней",
+            "",
+            "<b>Последние выпуски</b> (токены: вход → выход)",
+        ]
+        for d in days[:SPEND_DAYS]:
+            tokens = f"{_tokens(d.input_tokens)} → {_tokens(d.output_tokens)}"
+            lines.append(f"{fmt_date_short(d.digest_date)} · ${d.cost_usd:.3f} · {tokens}")
+        unpriced = sum(d.unpriced for d in days)
+        if unpriced:
+            lines += ["", f"⚠️ Запросов без известной цены: {unpriced}, в суммы они не вошли."]
+    else:
+        lines.append("Данных пока нет: учёт начнётся со следующего выпуска.")
+    lines += ["", f'Это расчёт по токенам. Точный счёт: <a href="{_CONSOLE_COST_URL}">Console</a>']
+    return "\n".join(lines)
 
 
 def saved_button_label(post: Post) -> str:

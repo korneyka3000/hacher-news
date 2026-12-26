@@ -37,7 +37,7 @@ def calls(monkeypatch):
 
         return call
 
-    for name in ("add_user", "subscribe", "unsubscribe", "latest_date"):
+    for name in ("add_user", "subscribe", "unsubscribe", "latest_date", "daily_spend"):
         monkeypatch.setattr(handlers.repo, name, fake(name))
 
     async def answer(self, text, **kwargs):
@@ -47,7 +47,7 @@ def calls(monkeypatch):
     return log
 
 
-async def _send(dp: Dispatcher, text: str, chat_type: str = "private") -> None:
+async def _send(dp: Dispatcher, text: str, chat_type: str = "private", owner: str = "") -> None:
     message = Message(
         message_id=1,
         date=datetime.now(timezone.utc),
@@ -56,7 +56,9 @@ async def _send(dp: Dispatcher, text: str, chat_type: str = "private") -> None:
         text=text,
         entities=[MessageEntity(type="bot_command", offset=0, length=len(text.split()[0]))],
     )
-    await dp.feed_update(BOT, Update(update_id=1, message=message), session=None)
+    await dp.feed_update(
+        BOT, Update(update_id=1, message=message), session=None, owner_chat_id=owner
+    )
 
 
 async def test_start_subscribes(dispatcher, calls):
@@ -78,6 +80,18 @@ async def test_stop_unsubscribes(dispatcher, calls):
 async def test_menu_does_not_subscribe(dispatcher, calls):
     await _send(dispatcher, "/menu")
     assert calls == [("answer", handlers._MENU_TEXT)]
+
+
+async def test_stats_are_for_the_owner_only(dispatcher, calls, monkeypatch):
+    async def daily_spend(session):
+        return []
+
+    monkeypatch.setattr(handlers.repo, "daily_spend", daily_spend)
+    await _send(dispatcher, "/stats", owner="8")
+    await _send(dispatcher, "/stats", owner="")  # TELEGRAM_CHAT_ID не задан
+    assert calls == []
+    await _send(dispatcher, "/stats", owner="7")
+    assert [c[0] for c in calls] == ["answer"]
 
 
 async def test_groups_are_ignored(dispatcher, calls):

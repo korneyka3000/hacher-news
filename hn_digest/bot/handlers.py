@@ -25,7 +25,7 @@ from .callbacks import (
     SavedOpenCb,
 )
 from .keyboards import PAGE_DATES, PAGE_SAVED
-from .render import render_card
+from .render import render_card, render_spend
 
 router = Router()
 
@@ -73,6 +73,15 @@ async def cmd_stop(message: Message, session: AsyncSession) -> None:
         return
     await repo.unsubscribe(session, [message.from_user.id])
     await message.answer(_GOODBYE)
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, session: AsyncSession, owner_chat_id: str) -> None:
+    """Расход на Claude API. Бот открыт всем, поэтому отвечаем только владельцу."""
+    if str(message.chat.id) != owner_chat_id:
+        return
+    text = render_spend(await repo.daily_spend(session), date.today())
+    await message.answer(text, disable_web_page_preview=True)
 
 
 async def _send_latest(message: Message, session: AsyncSession, user_id: int) -> None:

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 
 from hn_digest.bot.render import (
     date_button_label,
     fmt_date,
     fmt_date_short,
     render_card,
+    render_spend,
     saved_button_label,
 )
 from hn_digest.db.models import Post
+from hn_digest.db.repo import DailySpend
 
 
 def make_post(**kw) -> Post:
@@ -74,3 +77,19 @@ def test_saved_button_label_truncates():
     assert lbl.startswith("⭐")
     assert "…" in lbl
     assert len(lbl) < 60
+
+
+def test_spend_summary():
+    days = [
+        DailySpend(date(2027, 1, 1), 15_200, 4_900, Decimal("0.1588"), 0),
+        DailySpend(date(2026, 12, 31), 10_000, 3_000, Decimal("0.1"), 1),
+    ]
+    text = render_spend(days, date(2027, 1, 2))
+    assert "За янв 2027: <b>$0.16</b>" in text
+    assert "Всего с 31 дек 2026: $0.26" in text
+    assert "1 янв · $0.159 · 15.2k → 4.9k" in text
+    assert "без известной цены: 1" in text
+
+
+def test_spend_without_data():
+    assert "Данных пока нет" in render_spend([], date(2027, 1, 2))

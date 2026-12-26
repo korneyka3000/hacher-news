@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
 
     engine = make_engine(settings.database_url)
     bot = create_bot(settings.telegram_bot_token)
-    dp = build_dispatcher(make_sessionmaker(engine))
+    dp = build_dispatcher(make_sessionmaker(engine), settings.telegram_chat_id)
     app.state.bot = bot
     app.state.dp = dp
     app.state.secret = settings.webhook_secret

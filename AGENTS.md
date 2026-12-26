@@ -44,6 +44,7 @@ pipeline._claim()               # захват дня в digest_runs
 | `models.py`        | `Story` (кандидат) и `CuratedItem` (после Claude). Чистые dataclass'ы.  |
 | `sources.py`       | Fetch с Hacker News (Algolia), пороги, дедуп внутри выборки.            |
 | `curation.py`      | Запрос к Claude API, промпт, схема и разбор ответа.                      |
+| `pricing.py`       | Цены моделей и расчёт стоимости запроса (`/stats`, таблица `api_usage`). |
 | `formatting.py`    | Сборка Telegram-сообщений: HTML-экранирование, чанкинг под лимит.        |
 | `telegram.py`      | `TelegramClient`: `send`, `send_all`, `send_error`.                      |
 | `pipeline.py`      | Оркестрация + обработка падений + уведомление.                          |
